@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>AirLink</AssemblyName>
+    <RootNamespace>AirLink.Receiver</RootNamespace>
+    <PlatformTarget>x64</PlatformTarget>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Version>1.0.0</Version>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+  <ItemGroup><ProjectReference Include="..\AirLink.Core\AirLink.Core.csproj" /></ItemGroup>
+  <!-- tools/fetch-ffmpeg.ps1 places an LGPL ffmpeg build here; it is copied next to AirLink.exe -->
+  <ItemGroup><None Include="ffmpeg\**" Exclude="ffmpeg\.gitkeep" CopyToOutputDirectory="PreserveNewest" LinkBase="ffmpeg" /></ItemGroup>
+</Project>
