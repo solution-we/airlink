@@ -1,0 +1,43 @@
+name: build
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: 8.0.x }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - name: Tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg zbar-tools
+          pip install opencv-python-headless numpy
+          curl -sL -o /tmp/kotlinc.zip https://github.com/JetBrains/kotlin/releases/download/v2.0.21/kotlin-compiler-2.0.21.zip
+          sudo unzip -q /tmp/kotlinc.zip -d /opt && echo /opt/kotlinc/bin >> $GITHUB_PATH
+      - run: tools/test-all.sh
+  android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: android-actions/setup-android@v3
+      - name: Build debug APKs (debug-signed, installable)
+        working-directory: android
+        run: ./gradlew :sender:assembleDebug :relay:assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with: { name: airlink-apks, path: "android/*/build/outputs/apk/debug/*.apk" }
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: 8.0.x }
+      - run: choco install innosetup -y --no-progress
+      - run: ./tools/build-windows.ps1
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with: { name: airlink-windows, path: |
+            windows/installer/Output/AirLink-Setup.exe
+            windows/AirLink.Receiver/bin/publish }
