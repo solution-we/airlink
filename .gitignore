@@ -1,0 +1,8 @@
+bin/
+obj/
+build/
+.gradle/
+local.properties
+*.iml
+windows/AirLink.Receiver/ffmpeg/*.exe
+windows/installer/Output/
