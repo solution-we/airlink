@@ -5,108 +5,324 @@ using AirLink.Core;
 namespace AirLink.Receiver;
 
 /// <summary>
-/// Decodes the Annex-B / OBU elementary stream with ffmpeg (LGPL build, bundled) in low-latency mode and returns BGRA frames.
-/// Hardware decoding (D3D11VA/DXVA) is tried first and the decoder automatically falls back to software if ffmpeg exits early.
-/// Frames from the network are queued (bounded); on overflow the queue is flushed and a key frame is requested rather than letting latency build up.
+/// Low-latency FFmpeg decoder for the encoded access units received by AirLink.
+/// The input queue is deliberately small. If decoding falls behind, queued
+/// dependent frames are discarded and decoding resumes only at a keyframe.
 /// </summary>
 public sealed class FfmpegDecoder : IDisposable
 {
     public sealed record Frame(byte[] Buffer, int Width, int Height);
+
     public event Action<Frame>? FrameDecoded;
     public event Action<double>? DecodeMs;
     public event Action? NeedKeyframe;
     public event Action<string>? Log;
+
     public bool HardwareDecode { get; set; } = true;
 
-    private Process? proc; private Thread? reader, writer; private StreamConfig? cfg;
-    private readonly Queue<(byte[] Data, long T)> queue = new(); private readonly object qlock = new();
-    private readonly Queue<long> inflight = new(); private volatile bool running; private bool needKey; private int framesOut; private bool usingHw;
-    private const int MaxQueue = 6;
-    private static readonly byte[] AudH264 = { 0, 0, 0, 1, 0x09, 0xF0 }, AudHevc = { 0, 0, 0, 1, 0x46, 0x01, 0x50 };
+    private readonly object queueLock = new();
+    private readonly Queue<(byte[] Data, long Timestamp)> queue = new();
+    private readonly Queue<long> inflight = new();
+    private Process? process;
+    private Thread? readerThread;
+    private Thread? writerThread;
+    private StreamConfig? config;
+    private volatile bool running;
+    private bool waitingForKeyframe = true;
+    private bool usingHardware;
+    private int decodedFrames;
+
+    // At 90 FPS, four queued access units are approximately 44 ms.
+    private const int MaxQueuedFrames = 4;
+
+    private static readonly byte[] H264Aud = { 0, 0, 0, 1, 0x09, 0xF0 };
+    private static readonly byte[] HevcAud = { 0, 0, 0, 1, 0x46, 0x01, 0x50 };
 
     public static string? FindFfmpeg()
     {
-        var local = Path.Combine(AppContext.BaseDirectory, "ffmpeg", "ffmpeg.exe"); if (File.Exists(local)) return local;
-        string exeName = OperatingSystem.IsWindows() ? "ffmpeg.exe" : "ffmpeg";
-        foreach (var d in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator)) { try { var p = Path.Combine(d.Trim('"'), exeName); if (File.Exists(p)) return p; } catch { } }
+        string local = Path.Combine(AppContext.BaseDirectory, "ffmpeg", "ffmpeg.exe");
+        if (File.Exists(local)) return local;
+
+        string executable = OperatingSystem.IsWindows() ? "ffmpeg.exe" : "ffmpeg";
+        foreach (string directory in (Environment.GetEnvironmentVariable("PATH") ?? "")
+                     .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            try
+            {
+                string candidate = Path.Combine(directory.Trim('"'), executable);
+                if (File.Exists(candidate)) return candidate;
+            }
+            catch { }
+        }
         return null;
     }
 
-    public bool Start(StreamConfig c)
+    public bool Start(StreamConfig streamConfig)
     {
-        Stop(); cfg = c; var exe = FindFfmpeg(); if (exe == null) { Log?.Invoke("ffmpeg.exe not found (expected next to AirLink.exe in .\\ffmpeg)"); return false; }
-        string fmt = c.Codec switch { Wire.CodecHevc => "hevc", Wire.CodecAv1 => "obu", _ => "h264" };
-        usingHw = HardwareDecode;
-        var args = $"-hide_banner -loglevel error -nostdin -fflags +discardcorrupt -flags low_delay -probesize 32 -analyzeduration 0 {(usingHw ? "-hwaccel auto " : "")}-f {fmt} -i pipe:0 -an -fps_mode passthrough -f rawvideo -pix_fmt bgra pipe:1";
-        var psi = new ProcessStartInfo(exe, args) { RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
-        try { proc = Process.Start(psi); } catch (Exception e) { Log?.Invoke("cannot start ffmpeg: " + e.Message); return false; }
-        proc!.ErrorDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) Log?.Invoke("ffmpeg: " + e.Data); }; proc.BeginErrorReadLine();
-        running = true; needKey = true; framesOut = 0; lock (qlock) { queue.Clear(); inflight.Clear(); }
-        var p = proc; int w = c.Width, h = c.Height;
-        reader = new Thread(() => ReadLoop(p, w, h)) { IsBackground = true, Name = "ffmpeg-out", Priority = ThreadPriority.AboveNormal }; reader.Start();
-        writer = new Thread(() => WriteLoop(p)) { IsBackground = true, Name = "ffmpeg-in" }; writer.Start();
-        Log?.Invoke($"decoder started {c.CodecName} {w}x{h} ({(usingHw ? "hardware" : "software")})");
+        Stop();
+        config = streamConfig;
+
+        string? executable = FindFfmpeg();
+        if (executable == null)
+        {
+            Log?.Invoke("ffmpeg.exe not found (expected .\\ffmpeg\\ffmpeg.exe next to AirLink.exe)");
+            return false;
+        }
+
+        string inputFormat = streamConfig.Codec switch
+        {
+            Wire.CodecHevc => "hevc",
+            Wire.CodecAv1 => "obu",
+            _ => "h264"
+        };
+
+        usingHardware = HardwareDecode;
+        string hardwareArguments = usingHardware ? "-hwaccel auto " : "";
+        string arguments =
+            "-hide_banner -loglevel warning -nostdin " +
+            "-fflags +discardcorrupt+nobuffer -flags low_delay " +
+            "-probesize 32 -analyzeduration 0 " +
+            hardwareArguments +
+            $"-f {inputFormat} -i pipe:0 -an " +
+            "-fps_mode passthrough -f rawvideo -pix_fmt bgra pipe:1";
+
+        var startInfo = new ProcessStartInfo(executable, arguments)
+        {
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+
+        try
+        {
+            process = Process.Start(startInfo);
+            if (process == null)
+            {
+                Log?.Invoke("FFmpeg process could not be started.");
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            Log?.Invoke("Cannot start FFmpeg: " + ex.Message);
+            process = null;
+            return false;
+        }
+
+        Process activeProcess = process;
+        activeProcess.ErrorDataReceived += (_, e) =>
+        {
+            if (!string.IsNullOrWhiteSpace(e.Data)) Log?.Invoke("FFmpeg: " + e.Data);
+        };
+        activeProcess.BeginErrorReadLine();
+
+        lock (queueLock)
+        {
+            queue.Clear();
+            inflight.Clear();
+            waitingForKeyframe = true;
+        }
+
+        decodedFrames = 0;
+        running = true;
+        int width = streamConfig.Width;
+        int height = streamConfig.Height;
+
+        readerThread = new Thread(() => ReadLoop(activeProcess, width, height))
+        {
+            IsBackground = true,
+            Name = "AirLink-FFmpeg-Reader",
+            Priority = ThreadPriority.AboveNormal
+        };
+        writerThread = new Thread(() => WriteLoop(activeProcess))
+        {
+            IsBackground = true,
+            Name = "AirLink-FFmpeg-Writer",
+            Priority = ThreadPriority.AboveNormal
+        };
+
+        readerThread.Start();
+        writerThread.Start();
+        Log?.Invoke($"Decoder started: {streamConfig.CodecName} {width}x{height} ({(usingHardware ? "hardware requested" : "software")})");
         return true;
     }
 
-    public void Feed(EncodedFrame f)
+    public void Feed(EncodedFrame frame)
     {
-        lock (qlock)
+        bool requestKeyframe = false;
+        lock (queueLock)
         {
-            if (needKey && !f.Key) return;               // never start/resume decoding mid-GOP
-            if (f.Key) needKey = false;
-            if (queue.Count >= (framesOut == 0 ? 240 : MaxQueue)) {   // deep queue only while ffmpeg warms up; it then catches up faster than real time
-                queue.Clear(); needKey = true; if (!f.Key) { Monitor.PulseAll(qlock); NeedKeyframe?.Invoke(); return; } needKey = false; }
-            queue.Enqueue((f.Data, Stopwatch.GetTimestamp())); Monitor.Pulse(qlock);
+            if (!running) return;
+            if (waitingForKeyframe && !frame.Key) return;
+
+            if (frame.Key) waitingForKeyframe = false;
+
+            if (queue.Count >= MaxQueuedFrames)
+            {
+                // H.264/HEVC P-frames depend on earlier reference frames. Do not
+                // drop an arbitrary middle frame and continue decoding the GOP.
+                queue.Clear();
+                waitingForKeyframe = true;
+                if (frame.Key)
+                    waitingForKeyframe = false;
+                else
+                    requestKeyframe = true;
+            }
+
+            if (!waitingForKeyframe)
+            {
+                queue.Enqueue((frame.Data, Stopwatch.GetTimestamp()));
+                Monitor.Pulse(queueLock);
+            }
+        }
+
+        if (requestKeyframe)
+        {
+            Log?.Invoke("Decoder input queue overloaded; discarded queued GOP data and requested a keyframe.");
+            NeedKeyframe?.Invoke();
         }
     }
 
-    private void WriteLoop(Process p)
+    private void WriteLoop(Process activeProcess)
     {
         try
         {
-            var stdin = p.StandardInput.BaseStream;
-            while (running && !p.HasExited)
+            Stream input = activeProcess.StandardInput.BaseStream;
+            while (running && !activeProcess.HasExited)
             {
-                (byte[] Data, long T) item;
-                lock (qlock) { while (queue.Count == 0 && running) Monitor.Wait(qlock, 100); if (!running) return; if (queue.Count == 0) continue; item = queue.Dequeue(); inflight.Enqueue(item.T); }
-                stdin.Write(item.Data, 0, item.Data.Length);
-                // An Access Unit Delimiter after each frame lets ffmpeg's raw parser emit the frame now instead of waiting for the next one (saves a frame of latency).
-                var aud = cfg?.Codec switch { Wire.CodecH264 => AudH264, Wire.CodecHevc => AudHevc, _ => null }; if (aud != null) stdin.Write(aud, 0, aud.Length);
-                stdin.Flush();
+                (byte[] Data, long Timestamp) item;
+                lock (queueLock)
+                {
+                    while (queue.Count == 0 && running)
+                        Monitor.Wait(queueLock, 100);
+                    if (!running) return;
+                    if (queue.Count == 0) continue;
+                    item = queue.Dequeue();
+                    inflight.Enqueue(item.Timestamp);
+                }
+
+                input.Write(item.Data, 0, item.Data.Length);
+                byte[]? aud = config?.Codec switch
+                {
+                    Wire.CodecH264 => H264Aud,
+                    Wire.CodecHevc => HevcAud,
+                    _ => null
+                };
+                if (aud != null) input.Write(aud, 0, aud.Length);
             }
         }
-        catch (Exception e) { if (running) Log?.Invoke("decoder input closed: " + e.Message); }
+        catch (Exception ex)
+        {
+            if (running) Log?.Invoke("FFmpeg input pipe failed: " + ex.Message);
+        }
     }
 
-    private void ReadLoop(Process p, int w, int h)
+    private void ReadLoop(Process activeProcess, int width, int height)
     {
-        int size = w * h * 4; var started = Stopwatch.StartNew();
+        int frameBytes;
+        try { frameBytes = checked(width * height * 4); }
+        catch (OverflowException)
+        {
+            Log?.Invoke("Invalid video dimensions; decoded frame size overflowed.");
+            return;
+        }
+
+        var startup = Stopwatch.StartNew();
         try
         {
-            var stdout = p.StandardOutput.BaseStream;
-            while (running)
+            Stream output = activeProcess.StandardOutput.BaseStream;
+            while (running && !activeProcess.HasExited)
             {
-                var buf = ArrayPool<byte>.Shared.Rent(size);
-                try { stdout.ReadExactly(buf, 0, size); } catch { ArrayPool<byte>.Shared.Return(buf); break; }
-                long t; lock (qlock) t = inflight.Count > 0 ? inflight.Dequeue() : 0;
-                if (t != 0) DecodeMs?.Invoke((Stopwatch.GetTimestamp() - t) * 1000.0 / Stopwatch.Frequency);
-                framesOut++; FrameDecoded?.Invoke(new Frame(buf, w, h));
+                byte[] buffer = ArrayPool<byte>.Shared.Rent(frameBytes);
+                try
+                {
+                    output.ReadExactly(buffer, 0, frameBytes);
+                }
+                catch
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
+                    break;
+                }
+
+                long timestamp = 0;
+                lock (queueLock)
+                {
+                    if (inflight.Count > 0) timestamp = inflight.Dequeue();
+                }
+
+                if (timestamp != 0)
+                    DecodeMs?.Invoke((Stopwatch.GetTimestamp() - timestamp) * 1000.0 / Stopwatch.Frequency);
+
+                Interlocked.Increment(ref decodedFrames);
+                var handler = FrameDecoded;
+                if (handler == null)
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
+                    continue;
+                }
+
+                try { handler(new Frame(buffer, width, height)); }
+                catch
+                {
+                    // A subscriber owns the buffer only after its callback succeeds.
+                    ArrayPool<byte>.Shared.Return(buffer);
+                    throw;
+                }
             }
         }
-        catch (Exception e) { if (running) Log?.Invoke("decoder output error: " + e.Message); }
-        if (running && framesOut == 0 && usingHw && started.ElapsedMilliseconds < 5000)
-        {   // hardware path failed before producing anything: retry in software
-            Log?.Invoke("hardware decode failed — falling back to software"); HardwareDecode = false; var c = cfg; if (c != null) ThreadPool.QueueUserWorkItem(_ => { Start(c); NeedKeyframe?.Invoke(); });
+        catch (Exception ex)
+        {
+            if (running) Log?.Invoke("FFmpeg output pipe failed: " + ex.Message);
+        }
+
+        if (running && Volatile.Read(ref decodedFrames) == 0 && usingHardware && startup.ElapsedMilliseconds < 5000)
+        {
+            Log?.Invoke("Hardware decoding produced no frames; retrying with software decoding.");
+            HardwareDecode = false;
+            StreamConfig? retryConfig = config;
+            if (retryConfig != null)
+            {
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    if (Start(retryConfig)) NeedKeyframe?.Invoke();
+                });
+            }
         }
     }
 
     public void Stop()
     {
-        running = false; lock (qlock) Monitor.PulseAll(qlock);
-        try { proc?.StandardInput.Close(); } catch { }
-        try { if (proc is { HasExited: false }) proc.Kill(true); } catch { }
-        try { proc?.Dispose(); } catch { } proc = null;
+        running = false;
+        lock (queueLock)
+        {
+            queue.Clear();
+            inflight.Clear();
+            Monitor.PulseAll(queueLock);
+        }
+
+        Process? oldProcess = process;
+        process = null;
+        try { oldProcess?.StandardInput.Close(); } catch { }
+        try
+        {
+            if (oldProcess is { HasExited: false }) oldProcess.Kill(entireProcessTree: true);
+        }
+        catch { }
+
+        JoinUnlessCurrent(readerThread);
+        JoinUnlessCurrent(writerThread);
+        readerThread = null;
+        writerThread = null;
+        try { oldProcess?.Dispose(); } catch { }
     }
+
+    private static void JoinUnlessCurrent(Thread? thread)
+    {
+        if (thread == null || thread == Thread.CurrentThread) return;
+        try { thread.Join(750); } catch { }
+    }
+
     public void Dispose() => Stop();
 }
