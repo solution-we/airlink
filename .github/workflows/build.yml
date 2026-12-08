@@ -11,16 +11,19 @@ jobs:
     runs-on: ubuntu-24.04
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout source
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-dotnet@v4
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
 
-      - uses: actions/setup-java@v4
+      - name: Setup Java
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: '17'
 
       - name: Install test dependencies
         run: |
@@ -29,7 +32,7 @@ jobs:
           python3 -m pip install opencv-python-headless numpy
           curl -sL -o /tmp/kotlinc.zip https://github.com/JetBrains/kotlin/releases/download/v2.0.21/kotlin-compiler-2.0.21.zip
           sudo unzip -q /tmp/kotlinc.zip -d /opt
-          echo /opt/kotlinc/bin >> $GITHUB_PATH
+          echo /opt/kotlinc/bin >> "$GITHUB_PATH"
 
       - name: Run all tests
         run: bash tools/test-all.sh
@@ -38,33 +41,47 @@ jobs:
     runs-on: ubuntu-24.04
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout source
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
+      - name: Setup Java
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: '17'
 
-      - uses: android-actions/setup-android@v3
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
+          packages: platform-tools
 
-      - name: Build Android APKs
+      - name: Build Sender and Relay APKs
         working-directory: android
-        run: ./gradlew :sender:assembleDebug :relay:assembleDebug --no-daemon
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :sender:assembleDebug :relay:assembleDebug --no-daemon
 
       - name: Upload Android APKs
         uses: actions/upload-artifact@v4
         with:
           name: airlink-apks
-          path: android/*/build/outputs/apk/debug/*.apk
+          path: |
+            android/sender/build/outputs/apk/debug/*.apk
+            android/relay/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+          retention-days: 14
 
   windows:
     runs-on: windows-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout source
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-dotnet@v4
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
 
@@ -83,3 +100,4 @@ jobs:
             windows/installer/Output/AirLink-Setup.exe
             windows/AirLink.Receiver/bin/publish/**
           if-no-files-found: error
+          retention-days: 14
