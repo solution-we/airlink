@@ -20,7 +20,7 @@
     <Grid Grid.Row="1">
       <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition x:Name="PanelCol" Width="0" /></Grid.ColumnDefinitions>
       <Grid Grid.Column="0" Background="Black">
-        <Image x:Name="Video" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality" />
+        <Image x:Name="Video" Stretch="Uniform" RenderOptions.BitmapScalingMode="LowQuality" />
         <Border x:Name="OverlayBox" Background="#B0000000" CornerRadius="8" Padding="10,8" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="12" Visibility="Collapsed">
           <TextBlock x:Name="Overlay" FontFamily="Consolas" FontSize="13" Foreground="#9FF3FF" />
         </Border>
