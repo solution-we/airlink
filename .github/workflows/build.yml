@@ -9,6 +9,7 @@ on:
 jobs:
   tests:
     runs-on: ubuntu-24.04
+
     steps:
       - uses: actions/checkout@v4
 
@@ -21,19 +22,21 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Tools
+      - name: Install test dependencies
         run: |
-          sudo apt-get update && sudo apt-get install -y ffmpeg zbar-tools
-          pip install opencv-python-headless numpy
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg zbar-tools
+          python3 -m pip install opencv-python-headless numpy
           curl -sL -o /tmp/kotlinc.zip https://github.com/JetBrains/kotlin/releases/download/v2.0.21/kotlin-compiler-2.0.21.zip
           sudo unzip -q /tmp/kotlinc.zip -d /opt
           echo /opt/kotlinc/bin >> $GITHUB_PATH
 
-      - name: Run tests
-        run: tools/test-all.sh
+      - name: Run all tests
+        run: bash tools/test-all.sh
 
   android:
     runs-on: ubuntu-24.04
+
     steps:
       - uses: actions/checkout@v4
 
@@ -44,7 +47,7 @@ jobs:
 
       - uses: android-actions/setup-android@v3
 
-      - name: Build debug APKs
+      - name: Build Android APKs
         working-directory: android
         run: ./gradlew :sender:assembleDebug :relay:assembleDebug --no-daemon
 
@@ -57,6 +60,7 @@ jobs:
 
   windows:
     runs-on: windows-latest
+
     steps:
       - uses: actions/checkout@v4
 
